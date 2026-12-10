@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 // twoContextKubeconfig has two clusters, and its current-context is ctx-a.
@@ -95,6 +96,82 @@ func TestPrerequisitesKubeContext(t *testing.T) {
 		_, collected, err := runUnderRoot(t, "--kubeconfig", kubeconfig, "--kube-context", "nope")
 		assert.False(t, collected, "the checks must not run against a cluster the user did not name")
 		assert.ErrorContains(t, err, "could not create kube client")
+	})
+}
+
+// inClusterHost is the API server the faked in-cluster config points at.
+const inClusterHost = "in-cluster.example:443"
+
+// fakeInCluster makes the client builder behave as if it ran in a pod, and
+// records the inCluster flag it returns. The real builder still runs: it is
+// only wrapped, and only rest.InClusterConfig is replaced.
+func fakeInCluster(t *testing.T) (inCluster *bool, inClusterCalled *bool) {
+	t.Helper()
+	inCluster = new(bool)
+	inClusterCalled = new(bool)
+
+	origInCluster := inClusterConfig
+	origBuild := buildKubeClient
+	t.Cleanup(func() {
+		inClusterConfig = origInCluster
+		buildKubeClient = origBuild
+	})
+
+	inClusterConfig = func() (*rest.Config, error) {
+		*inClusterCalled = true
+		return &rest.Config{Host: "https://" + inClusterHost, BearerToken: "in-cluster-token"}, nil
+	}
+	buildKubeClient = func(kubeconfigPath, kubeContext string) (*kubernetes.Clientset, bool) {
+		clientSet, ic := origBuild(kubeconfigPath, kubeContext)
+		*inCluster = ic
+		return clientSet, ic
+	}
+	return inCluster, inClusterCalled
+}
+
+func TestPrerequisitesExplicitKubeconfigBeatsInCluster(t *testing.T) {
+	kubeconfig := writeTwoContextKubeconfig(t)
+
+	t.Run("--kubeconfig is used instead of the in-cluster config", func(t *testing.T) {
+		inCluster, inClusterCalled := fakeInCluster(t)
+		host, collected, err := runUnderRoot(t, "--kubeconfig", kubeconfig)
+		require.True(t, collected)
+		require.ErrorContains(t, err, "stop after collecting")
+		assert.Equal(t, "cluster-a.example:6443", host)
+		assert.False(t, *inCluster)
+		assert.False(t, *inClusterCalled, "in-cluster config must not be tried with an explicit --kubeconfig")
+	})
+
+	t.Run("--kubeconfig honors --kube-context inside a cluster", func(t *testing.T) {
+		inCluster, inClusterCalled := fakeInCluster(t)
+		host, collected, err := runUnderRoot(t, "--kubeconfig", kubeconfig, "--kube-context", "ctx-b")
+		require.True(t, collected)
+		require.ErrorContains(t, err, "stop after collecting")
+		assert.Equal(t, "cluster-b.example:6443", host)
+		assert.False(t, *inCluster)
+		assert.False(t, *inClusterCalled)
+	})
+
+	t.Run("an unreadable --kubeconfig fails instead of falling back to in-cluster", func(t *testing.T) {
+		inCluster, inClusterCalled := fakeInCluster(t)
+		missing := filepath.Join(t.TempDir(), "does-not-exist")
+		_, collected, err := runUnderRoot(t, "--kubeconfig", missing)
+		assert.False(t, collected, "the checks must not run against the pod's own cluster")
+		assert.ErrorContains(t, err, "could not create kube client")
+		assert.False(t, *inCluster)
+		assert.False(t, *inClusterCalled)
+	})
+
+	t.Run("without --kubeconfig the in-cluster config is still used", func(t *testing.T) {
+		// A kubeconfig is reachable via $KUBECONFIG, but in-cluster wins.
+		t.Setenv("KUBECONFIG", kubeconfig)
+		inCluster, inClusterCalled := fakeInCluster(t)
+		host, collected, err := runUnderRoot(t)
+		require.True(t, collected)
+		require.ErrorContains(t, err, "stop after collecting")
+		assert.Equal(t, inClusterHost, host)
+		assert.True(t, *inCluster)
+		assert.True(t, *inClusterCalled)
 	})
 }
 

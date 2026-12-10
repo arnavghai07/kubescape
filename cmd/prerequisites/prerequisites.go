@@ -24,6 +24,8 @@ import (
 var (
 	buildKubeClient    = newKubeClient
 	collectClusterData = common.CollectClusterData
+	// inClusterConfig is rest.InClusterConfig; tests replace it to run as if in a pod.
+	inClusterConfig = rest.InClusterConfig
 )
 
 var prerequisitesCmdExamples = fmt.Sprintf(`
@@ -70,22 +72,40 @@ func GetPreReqCmd(ks meta.IKubescape) *cobra.Command {
 	return preReqCmd
 }
 
-// newKubeClient builds the client the checks run against. Like
-// common.BuildKubeClient, it takes the in-cluster config when there is one.
-// Outside a cluster it picks the kubeconfig the way kubectl and the other
-// commands do: --kubeconfig, else $KUBECONFIG, else $HOME/.kube/config; and the
-// context named by --kube-context, else the file's current-context.
+// newKubeClient builds the client the checks run against.
+//
+// An explicit --kubeconfig takes precedence over in-cluster credentials: when
+// kubeconfigPath is set, that file is loaded (with the context named by
+// --kube-context, else its current-context) and the in-cluster config is never
+// tried, even inside a pod. If the file cannot be loaded, newKubeClient fails
+// rather than silently falling back to the pod's own cluster.
+//
+// Without --kubeconfig it takes the in-cluster config when there is one, like
+// common.BuildKubeClient. Outside a cluster it then picks the kubeconfig the way
+// kubectl and the other commands do: $KUBECONFIG, else $HOME/.kube/config; and
+// the context named by --kube-context, else the file's current-context.
 // common.BuildKubeClient only knows the one file and its current-context.
 func newKubeClient(kubeconfigPath, kubeContext string) (*kubernetes.Clientset, bool) {
-	config, err := rest.InClusterConfig()
-	inCluster := err == nil
+	kubeconfigPath = strings.TrimSpace(kubeconfigPath)
+
+	var config *rest.Config
+	var err error
+	inCluster := false
+	if kubeconfigPath == "" {
+		config, err = inClusterConfig()
+		inCluster = err == nil
+	}
 	if !inCluster {
 		rules := clientcmd.NewDefaultClientConfigLoadingRules()
 		rules.ExplicitPath = kubeconfigPath
 		overrides := &clientcmd.ConfigOverrides{CurrentContext: kubeContext}
 		config, err = clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
 		if err != nil {
-			logger.L().Error("Could not load in-cluster or local kubeconfig", helpers.Error(err))
+			if kubeconfigPath != "" {
+				logger.L().Error("Could not load kubeconfig", helpers.String("path", kubeconfigPath), helpers.Error(err))
+			} else {
+				logger.L().Error("Could not load in-cluster or local kubeconfig", helpers.Error(err))
+			}
 			return nil, false
 		}
 	}
